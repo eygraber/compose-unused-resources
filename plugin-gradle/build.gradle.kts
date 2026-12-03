@@ -65,4 +65,6 @@ tasks.named<PluginUnderTestMetadata>("pluginUnderTestMetadata") {
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
   // kotlin-dsl passes -Xuse-fir-lt=false, which Kotlin 2.4.20 deprecates and -Werror rejects.
   compilerOptions.freeCompilerArgs.add("-Xwarning-level=DEPRECATED_CLI_ARG:disabled")
+  compilerOptions.languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_3)
+  compilerOptions.apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_3)
 }
