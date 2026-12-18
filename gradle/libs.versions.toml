@@ -5,7 +5,7 @@ dokka = "2.3.1"
 
 conventions = "0.0.107"
 
-kotest = "6.2.7"
+kotest = "6.3.0"
 
 kotlin = "2.5.0"
 kotlinCompilerTesting = "0.16.0"
