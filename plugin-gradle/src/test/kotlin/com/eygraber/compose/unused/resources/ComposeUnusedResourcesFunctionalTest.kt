@@ -1,6 +1,8 @@
 package com.eygraber.compose.unused.resources
 
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContain
+import io.kotest.matchers.collections.shouldNotBeEmpty
 import io.kotest.matchers.collections.shouldNotContain
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
@@ -14,6 +16,7 @@ import java.io.File
 
 private const val ROOT_PLUGIN_ID = "com.eygraber.compose.unused.resources"
 private const val AGGREGATION_TASK = "findUnusedComposeResources"
+private const val PRUNE_TASK = "pruneCompileKotlinResourceIndex"
 
 /** Prints the outgoing index artifacts relative to the build dir, without running any compilation. */
 private val DUMP_TASK = """
@@ -63,91 +66,21 @@ class ComposeUnusedResourcesFunctionalTest {
 
     val result = runner("dumpCompileOutputs", "-q").build()
 
-    result.output.shouldContain("OUTPUT:compose-unused-resources/kotlin/main")
+    result.output.shouldContain("OUTPUT:intermediates/compose-unused-resources/kotlin/main")
   }
 
   @Test
   fun `a file dropped from the source set stops contributing records`() {
-    val compilerPluginJars = System.getProperty("testCompilerPluginClasspath")
-      .split(File.pathSeparator)
-      .joinToString { path -> "\"$path\"" }
+    writeCompilationFixture()
 
-    write("settings.gradle.kts", """rootProject.name = "fixture"""")
-    write(
-      "build.gradle.kts",
-      """
-      plugins {
-        id("org.jetbrains.kotlin.jvm")
-        id("$COMPILER_PLUGIN_ID")
-      }
-
-      repositories {
-        mavenCentral()
-      }
-
-      configurations.matching { it.name.startsWith("kotlinCompilerPluginClasspath") }.configureEach {
-        exclude(group = "com.eygraber")
-      }
-
-      dependencies {
-        "kotlinCompilerPluginClasspathMain"(files($compilerPluginJars))
-      }
-
-      if(providers.gradleProperty("dropOther").isPresent) {
-        kotlin.sourceSets["main"].kotlin.exclude("**/Other.kt")
-      }
-      """.trimIndent(),
-    )
-    write(
-      "src/main/kotlin/ComposeResources.kt",
-      """
-      package org.jetbrains.compose.resources
-      class StringResource
-      class DrawableResource
-      """.trimIndent(),
-    )
-    write(
-      "src/main/kotlin/Res.kt",
-      """
-      package com.example.feature
-
-      import org.jetbrains.compose.resources.DrawableResource
-      import org.jetbrains.compose.resources.StringResource
-
-      object Res {
-        object string
-        object drawable
-      }
-
-      val Res.string.used: StringResource get() = StringResource()
-      val Res.drawable.icon: DrawableResource get() = DrawableResource()
-      """.trimIndent(),
-    )
-    write(
-      "src/main/kotlin/Screen.kt",
-      """
-      package com.example.feature
-
-      fun render(): Any = Res.string.used
-      """.trimIndent(),
-    )
-    write(
-      "src/main/kotlin/Other.kt",
-      """
-      package com.example.feature
-
-      fun renderOther(): Any = Res.drawable.icon
-      """.trimIndent(),
-    )
-
-    runner("compileKotlin").build()
+    runner(PRUNE_TASK, "--configuration-cache").build()
 
     val index = File(projectDir.root, "build/compose-unused-resources/kotlin/main/resources.index")
     val firstRound = ResourceIndexFormat.parseRecords(index.readText())
     firstRound.map { record -> record.key }.shouldContain(ResourceKey("com.example.feature", "drawable", "icon"))
     firstRound.map { record -> record.sourceFile }.shouldContain("src/main/kotlin/Other.kt")
 
-    runner("compileKotlin", "-PdropOther=true").build()
+    runner(PRUNE_TASK, "-PdropOther=true", "--configuration-cache").build()
 
     val secondRound = ResourceIndexFormat.parseRecords(index.readText())
     secondRound
@@ -155,6 +88,30 @@ class ComposeUnusedResourcesFunctionalTest {
       .map { record -> record.key }
       .shouldContain(ResourceKey("com.example.feature", "string", "used"))
     secondRound.map { record -> record.sourceFile }.shouldNotContain("src/main/kotlin/Other.kt")
+  }
+
+  @Test
+  fun `the compile task does not depend on the plugin's classloader`() {
+    writeCompilationFixture()
+
+    val result = runner("compileKotlin", "--build-cache", "-Dorg.gradle.caching.debug=true").build()
+
+    val implementations = result.output.lines().filter { "implementation to build cache key" in it }
+    implementations.filter { "org.jetbrains.kotlin.gradle.tasks.KotlinCompile" in it }.shouldNotBeEmpty()
+    implementations.filter { "com.eygraber" in it }.shouldBeEmpty()
+  }
+
+  @Test
+  fun `a missing compiled index removes the pruned index`() {
+    writeCompilationFixture()
+    runner(PRUNE_TASK).build()
+    val index = File(projectDir.root, "build/compose-unused-resources/kotlin/main/resources.index")
+    index.exists() shouldBe true
+
+    File(projectDir.root, "build/intermediates/compose-unused-resources/kotlin/main/resources.index").delete()
+    runner(PRUNE_TASK, "-x", "compileKotlin").build()
+
+    index.exists() shouldBe false
   }
 
   @Test
@@ -364,6 +321,80 @@ class ComposeUnusedResourcesFunctionalTest {
 
     val result = runner(AGGREGATION_TASK, "--check").build()
     result.output.shouldContain("No unused Compose resources found. (1 suppressed)")
+  }
+
+  private fun writeCompilationFixture() {
+    val compilerPluginJars = System.getProperty("testCompilerPluginClasspath")
+      .split(File.pathSeparator)
+      .joinToString { path -> "\"$path\"" }
+
+    write("settings.gradle.kts", """rootProject.name = "fixture"""")
+    write(
+      "build.gradle.kts",
+      """
+      plugins {
+        id("org.jetbrains.kotlin.jvm")
+        id("$COMPILER_PLUGIN_ID")
+      }
+
+      repositories {
+        mavenCentral()
+      }
+
+      configurations.matching { it.name.startsWith("kotlinCompilerPluginClasspath") }.configureEach {
+        exclude(group = "com.eygraber")
+      }
+
+      dependencies {
+        "kotlinCompilerPluginClasspathMain"(files($compilerPluginJars))
+      }
+
+      if(providers.gradleProperty("dropOther").isPresent) {
+        kotlin.sourceSets["main"].kotlin.exclude("**/Other.kt")
+      }
+      """.trimIndent(),
+    )
+    write(
+      "src/main/kotlin/ComposeResources.kt",
+      """
+      package org.jetbrains.compose.resources
+      class StringResource
+      class DrawableResource
+      """.trimIndent(),
+    )
+    write(
+      "src/main/kotlin/Res.kt",
+      """
+      package com.example.feature
+
+      import org.jetbrains.compose.resources.DrawableResource
+      import org.jetbrains.compose.resources.StringResource
+
+      object Res {
+        object string
+        object drawable
+      }
+
+      val Res.string.used: StringResource get() = StringResource()
+      val Res.drawable.icon: DrawableResource get() = DrawableResource()
+      """.trimIndent(),
+    )
+    write(
+      "src/main/kotlin/Screen.kt",
+      """
+      package com.example.feature
+
+      fun render(): Any = Res.string.used
+      """.trimIndent(),
+    )
+    write(
+      "src/main/kotlin/Other.kt",
+      """
+      package com.example.feature
+
+      fun renderOther(): Any = Res.drawable.icon
+      """.trimIndent(),
+    )
   }
 
   private fun runner(vararg arguments: String): GradleRunner =
