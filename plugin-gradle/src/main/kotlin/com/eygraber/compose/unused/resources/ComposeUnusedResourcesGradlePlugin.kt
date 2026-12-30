@@ -3,6 +3,7 @@ package com.eygraber.compose.unused.resources
 import org.gradle.api.Project
 import org.gradle.api.attributes.Usage
 import org.gradle.api.provider.Provider
+import org.gradle.kotlin.dsl.register
 import org.jetbrains.kotlin.gradle.plugin.InternalSubpluginOption
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -10,8 +11,6 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompileTool
-import java.io.File
-import java.io.IOException
 
 private const val COMPOSE_RESOURCE_INDEX_USAGE = "compose-resource-index"
 internal const val COMPILER_EXTENSION_NAME = "unusedComposeResourcesCompiler"
@@ -60,35 +59,40 @@ public class ComposeUnusedResourcesGradlePlugin : KotlinCompilerPluginSupportPlu
     // The target name disambiguates same-named compilations across KMP targets (every target has a
     // "main"); it is empty in Kotlin/JVM projects, which only have one target.
     val targetName = kotlinCompilation.target.name.ifEmpty { "kotlin" }
-    val indexDir = layout.buildDirectory.dir(
-      "compose-unused-resources/$targetName/${kotlinCompilation.name}",
-    )
-    val indexFile = indexDir.map { dir -> dir.file("resources.index") }
+    val compilationPath = "compose-unused-resources/$targetName/${kotlinCompilation.name}"
+    val compiledIndexDir = layout.buildDirectory.dir("intermediates/$compilationPath")
+    val compiledIndexFile = compiledIndexDir.map { dir -> dir.file("resources.index") }
     val rootDir = layout.projectDirectory.asFile
 
     kotlinCompilation.compileTaskProvider.configure {
       // The index is claimed as a compile output so that cache hits restore it.
       // The output is the directory, not the index file, because the Kotlin plugin restores each
       // compile output as a directory.
-      outputs.dir(indexDir).withPropertyName("composeUnusedResourcesIndex")
+      outputs.dir(compiledIndexDir).withPropertyName("composeUnusedResourcesIndex")
+    }
 
-      if(this is KotlinCompileTool) {
-        val sourceFiles = sources
-        doLast {
-          pruneIndexToSourceSet(indexFile.get().asFile, sourceFiles.files, rootDir)
-        }
-      }
+    val pruneTask = tasks.register<PruneComposeResourceIndexTask>(
+      "prune${kotlinCompilation.compileKotlinTaskName.replaceFirstChar(Char::uppercase)}ResourceIndex",
+    ) {
+      dependsOn(kotlinCompilation.compileTaskProvider)
+      compiledIndex.set(compiledIndexFile)
+      sourcePaths.set(
+        kotlinCompilation.compileTaskProvider.flatMap { compileTask ->
+          (compileTask as? KotlinCompileTool)?.sources?.elements?.map { files ->
+            files.map { it.asFile.relativeToOrSelf(rootDir).invariantSeparatorsPath }
+          }
+        },
+      )
+      prunedIndex.set(layout.buildDirectory.file("$compilationPath/resources.index"))
     }
 
     configurations.named(COMPOSE_RESOURCE_INDEX_CONFIGURATION) {
-      outgoing.artifact(indexFile) {
-        builtBy(kotlinCompilation.compileTaskProvider)
-      }
+      outgoing.artifact(pruneTask.flatMap { task -> task.prunedIndex })
     }
 
     // Internal options stay out of the task's input hash. An absolute path there would make the
     // cache key machine-specific.
-    indexFile.map { file ->
+    compiledIndexFile.map { file ->
       listOf(
         InternalSubpluginOption(
           key = COMPILER_PLUGIN_OPTION_OUTPUT_FILE,
@@ -101,28 +105,4 @@ public class ComposeUnusedResourcesGradlePlugin : KotlinCompilerPluginSupportPlu
       )
     }
   }
-}
-
-/**
- * Drops records of files that are no longer in the compilation's source set. The compiler plugin
- * cannot do this itself, because it only sees the files of the current round.
- */
-internal fun pruneIndexToSourceSet(indexFile: File, sourceFiles: Set<File>, rootDir: File) {
-  if(!indexFile.isFile) return
-
-  val sourcePaths = sourceFiles.mapTo(mutableSetOf()) { it.relativeToOrSelf(rootDir).invariantSeparatorsPath }
-  val records = try {
-    ResourceIndexFormat.parseRecords(indexFile.readText())
-  }
-  catch(_: IOException) {
-    return
-  }
-  catch(_: IllegalArgumentException) {
-    return
-  }
-  catch(_: IllegalStateException) {
-    return
-  }
-
-  indexFile.writeText(ResourceIndexFormat.serialize(records.filter { it.sourceFile in sourcePaths }))
 }
